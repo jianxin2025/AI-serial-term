@@ -1,0 +1,10 @@
+[package]
+name = "ast-mcp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ast-core = { path = "../ast-core" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

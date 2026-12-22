@@ -1,0 +1,12 @@
+[package]
+name = "ast-gui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ast-core = { path = "../ast-core" }
+ast-mcp = { path = "../ast-mcp" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+eframe = "0.29"
