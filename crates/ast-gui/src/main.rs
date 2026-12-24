@@ -1,6 +1,9 @@
 //! ast-gui: eframe/egui 本地界面 + 进程入口（argv 分发，spec §1/§6）。
 //! GUI 与内嵌 MCP HTTP 服务共享同一个 `PortManager` 实例。
 
+// Release 构建为 GUI 程序：双击不弹控制台窗口。CLI 子命令经管道读写仍正常。
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use ast_core::{Parity, PortConfig, PortManager};
 use eframe::egui;
 use std::sync::Arc;
@@ -53,9 +56,15 @@ fn run_gui() {
     });
 
     let app_manager = Arc::clone(&manager);
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1000.0, 700.0])
+            .with_min_inner_size([720.0, 420.0]),
+        ..Default::default()
+    };
     let result = eframe::run_native(
         "AI Serial Term",
-        eframe::NativeOptions::default(),
+        options,
         Box::new(move |_cc| Ok(Box::new(AstApp::new(Arc::clone(&app_manager))))),
     );
     if let Err(e) = result {
@@ -323,12 +332,22 @@ impl AstApp {
             return;
         }
         let tab = &mut self.tabs[idx];
-        egui::ScrollArea::vertical()
-            .auto_shrink([false; 2])
-            .stick_to_bottom(tab.auto_scroll)
-            .show(ui, |ui| {
-                ui.monospace(tab.view.as_str());
-            });
+        let frame = egui::Frame::none()
+            .fill(egui::Color32::from_rgb(18, 18, 22))
+            .inner_margin(8.0);
+        frame.show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false; 2])
+                .stick_to_bottom(tab.auto_scroll)
+                .show(ui, |ui| {
+                    ui.monospace(
+                        egui::RichText::new(tab.view.as_str())
+                            .monospace()
+                            .size(14.0)
+                            .color(egui::Color32::from_rgb(220, 220, 220)),
+                    );
+                });
+        });
     }
 
     /// 当前页签的发送框：Enter 或 Send 按钮发送。
@@ -525,6 +544,19 @@ impl eframe::App for AstApp {
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             self.toolbar_ui(ui);
         });
+        if let Some(error) = self.last_error.clone() {
+            egui::TopBottomPanel::top("error").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 90, 90),
+                        format!("Error: {error}"),
+                    );
+                    if ui.small_button("dismiss").clicked() {
+                        self.last_error = None;
+                    }
+                });
+            });
+        }
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
             self.tabs_ui(ui);
         });

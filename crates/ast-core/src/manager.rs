@@ -254,7 +254,17 @@ fn default_log_path(name: &str) -> PathBuf {
         })
         .collect();
     let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-    PathBuf::from("logs").join(safe).join(format!("{ts}.log"))
+    default_log_root().join(safe).join(format!("{ts}.log"))
+}
+
+/// 默认日志根目录：exe 所在目录（双击运行时 cwd 不可靠），失败回退当前目录。
+fn default_log_root() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join("logs");
+        }
+    }
+    PathBuf::from("logs")
 }
 
 fn to_serial_data_bits(bits: u8) -> serialport::DataBits {
