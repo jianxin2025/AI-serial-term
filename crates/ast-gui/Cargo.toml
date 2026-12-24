@@ -3,6 +3,10 @@ name = "ast-gui"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "ast"
+path = "src/main.rs"
+
 [dependencies]
 ast-core = { path = "../ast-core" }
 ast-mcp = { path = "../ast-mcp" }
