@@ -243,7 +243,7 @@ fn reader_loop(shared: Arc<SharedState>, mut port: Box<dyn serialport::SerialPor
 /// Linux 下串口名是绝对路径（/dev/ttyUSB0），直接 join 会覆盖 `logs` 前缀，
 /// 故先清洗为不含路径分隔符的安全文件名。
 fn default_log_path(name: &str) -> PathBuf {
-    let safe: String = name
+    let mut safe: String = name
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
@@ -253,6 +253,17 @@ fn default_log_path(name: &str) -> PathBuf {
             }
         })
         .collect();
+    // Windows 保留设备名（COM1-9/LPT1-9/CON/PRN/AUX/NUL）不能作为目录组件，
+    // 否则 CreateFile 报"目录名称无效"（os error 267）。加前缀避开。
+    let upper = safe.to_ascii_uppercase();
+    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3].is_ascii_digit()
+            && upper.as_bytes()[3] != b'0');
+    if reserved {
+        safe = format!("port_{safe}");
+    }
     let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     default_log_root().join(safe).join(format!("{ts}.log"))
 }

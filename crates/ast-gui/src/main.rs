@@ -65,7 +65,10 @@ fn run_gui() {
     let result = eframe::run_native(
         "AI Serial Term",
         options,
-        Box::new(move |_cc| Ok(Box::new(AstApp::new(Arc::clone(&app_manager))))),
+        Box::new(move |cc| {
+            install_cjk_fonts(&cc.egui_ctx);
+            Ok(Box::new(AstApp::new(Arc::clone(&app_manager))))
+        }),
     );
     if let Err(e) = result {
         eprintln!("GUI failed: {e}");
@@ -570,6 +573,38 @@ impl eframe::App for AstApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             self.terminal_ui(ui);
         });
+    }
+}
+
+/// egui 默认字体不含中日韩字形；加载系统中文字体作为 Proportional/Monospace 回退，
+/// 否则中文（含板端 log 里的中文）显示为方块。找不到任何候选字体时静默跳过。
+fn install_cjk_fonts(ctx: &egui::Context) {
+    const CANDIDATES: &[&str] = &[
+        "C:\\Windows\\Fonts\\msyh.ttc",
+        "C:\\Windows\\Fonts\\msyh.ttf",
+        "C:\\Windows\\Fonts\\simhei.ttf",
+        "C:\\Windows\\Fonts\\simsun.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    ];
+    for path in CANDIDATES {
+        let Ok(data) = std::fs::read(path) else {
+            continue;
+        };
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert(
+            "cjk".to_owned(),
+            Arc::new(egui::FontData::from_owned(data)),
+        );
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .push("cjk".to_owned());
+        }
+        ctx.set_fonts(fonts);
+        return;
     }
 }
 
