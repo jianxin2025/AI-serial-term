@@ -592,10 +592,9 @@ fn install_cjk_fonts(ctx: &egui::Context) {
             continue;
         };
         let mut fonts = egui::FontDefinitions::default();
-        fonts.font_data.insert(
-            "cjk".to_owned(),
-            Arc::new(egui::FontData::from_owned(data)),
-        );
+        fonts
+            .font_data
+            .insert("cjk".to_owned(), egui::FontData::from_owned(data));
         for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
             fonts
                 .families
