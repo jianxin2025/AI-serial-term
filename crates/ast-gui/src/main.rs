@@ -1,4 +1,591 @@
+//! ast-gui: eframe/egui 本地界面 + 进程入口（argv 分发，spec §1/§6）。
+//! GUI 与内嵌 MCP HTTP 服务共享同一个 `PortManager` 实例。
+
+use ast_core::{Parity, PortConfig, PortManager};
+use eframe::egui;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// 内嵌 MCP HTTP 服务默认端口（spec §5）。
+const DEFAULT_MCP_PORT: u16 = 9527;
+/// 单个页签终端视图上限：2 MiB，超出从头部按字符边界裁剪。
+const MAX_VIEW_BYTES: usize = 2 * 1024 * 1024;
+/// 串口新数据轮询间隔，同时作为界面重绘节拍。
+const POLL_INTERVAL_MS: u64 = 100;
+
+const USAGE: &str = "\
+AI Serial Term - serial terminal with MCP access
+
+Usage:
+  ast                                  Launch the GUI (also serves MCP over HTTP on 127.0.0.1:9527)
+  ast --headless [--port <p>] [--lan] [--token <t>]
+                                       Run the MCP HTTP server without a GUI
+  ast mcp-stdio [--host <h>] [--port <p>] [--token <t>]
+                                       Bridge MCP over stdio to a running HTTP server
+  ast --help                           Show this help
+";
+
 fn main() {
-    // T06: argv dispatch — GUI(默认) / mcp-stdio / --headless
-    todo!("T06: egui window per spec §6")
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        None => run_gui(),
+        Some("--help") | Some("-h") => print!("{}", USAGE),
+        Some("mcp-stdio") => run_stdio(&args[1..]),
+        Some("--headless") => run_headless(&args[1..]),
+        Some(other) => {
+            eprintln!("unknown argument: {other}\n");
+            eprint!("{}", USAGE);
+            std::process::exit(2);
+        }
+    }
+}
+
+/// 默认模式：GUI + 内嵌 MCP HTTP 服务（同进程共享 PortManager）。
+fn run_gui() {
+    let manager = Arc::new(PortManager::new());
+
+    // 后台线程跑 HTTP 服务；端口被占用等错误只打印，不影响 GUI。
+    let server_manager = Arc::clone(&manager);
+    std::thread::spawn(move || {
+        if let Err(e) = ast_mcp::http::serve(server_manager, ast_mcp::http::HttpConfig::default()) {
+            eprintln!("embedded MCP HTTP server stopped: {e}");
+        }
+    });
+
+    let app_manager = Arc::clone(&manager);
+    let result = eframe::run_native(
+        "AI Serial Term",
+        eframe::NativeOptions::default(),
+        Box::new(move |_cc| Ok(Box::new(AstApp::new(Arc::clone(&app_manager))))),
+    );
+    if let Err(e) = result {
+        eprintln!("GUI failed: {e}");
+        std::process::exit(1);
+    }
+}
+
+/// `ast mcp-stdio --host <h> --port <p> --token <t>`：stdio ↔ HTTP 代理。
+fn run_stdio(args: &[String]) {
+    let mut host = "127.0.0.1".to_string();
+    let mut port = DEFAULT_MCP_PORT;
+    let mut token: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--host" => host = take_value(args, &mut i, "--host"),
+            "--port" => port = take_port(args, &mut i, "--port"),
+            "--token" => token = Some(take_value(args, &mut i, "--token")),
+            other => unknown_option(other, "mcp-stdio"),
+        }
+        i += 1;
+    }
+
+    if let Err(e) = ast_mcp::stdio::run(&host, port, token) {
+        eprintln!("mcp-stdio failed: {e}");
+        std::process::exit(1);
+    }
+}
+
+/// `ast --headless --port <p> --lan --token <t>`：无 GUI 的 MCP HTTP 服务。
+fn run_headless(args: &[String]) {
+    let mut cfg = ast_mcp::http::HttpConfig::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--port" => cfg.port = take_port(args, &mut i, "--port"),
+            "--lan" => cfg.bind_lan = true,
+            "--token" => cfg.token = Some(take_value(args, &mut i, "--token")),
+            other => unknown_option(other, "--headless"),
+        }
+        i += 1;
+    }
+
+    let manager = Arc::new(PortManager::new());
+    if let Err(e) = ast_mcp::http::serve(manager, cfg) {
+        eprintln!("MCP HTTP server failed: {e}");
+        std::process::exit(1);
+    }
+}
+
+/// 取 flag 后面的值；缺失则报用法并退出。
+fn take_value(args: &[String], i: &mut usize, flag: &str) -> String {
+    *i += 1;
+    match args.get(*i) {
+        Some(value) => value.clone(),
+        None => {
+            eprintln!("missing value for {flag}\n");
+            eprint!("{}", USAGE);
+            std::process::exit(2);
+        }
+    }
+}
+
+/// 取 flag 后面的端口值；解析失败则报用法并退出。
+fn take_port(args: &[String], i: &mut usize, flag: &str) -> u16 {
+    let value = take_value(args, i, flag);
+    match value.parse::<u16>() {
+        Ok(port) => port,
+        Err(_) => {
+            eprintln!("invalid value for {flag}: {value}\n");
+            eprint!("{}", USAGE);
+            std::process::exit(2);
+        }
+    }
+}
+
+fn unknown_option(arg: &str, command: &str) -> ! {
+    eprintln!("unknown argument for {command}: {arg}\n");
+    eprint!("{}", USAGE);
+    std::process::exit(2)
+}
+
+/// 单个串口页签的界面状态。
+struct TabState {
+    port: String,
+    /// 已读到的日志字节偏移（spec §3 游标）。
+    cursor: u64,
+    /// 已累积的带时间戳终端文本。
+    view: String,
+    input: String,
+    hex_send: bool,
+    append_crlf: bool,
+    auto_scroll: bool,
+}
+
+impl TabState {
+    fn new(port: String) -> Self {
+        Self {
+            port,
+            cursor: 0,
+            view: String::new(),
+            input: String::new(),
+            hex_send: false,
+            append_crlf: true,
+            auto_scroll: true,
+        }
+    }
+}
+
+struct AstApp {
+    manager: Arc<PortManager>,
+    tabs: Vec<TabState>,
+    active_tab: usize,
+    port_name: String,
+    baud_text: String,
+    data_bits: u8,
+    parity: Parity,
+    stop_bits: u8,
+    available_ports: Vec<String>,
+    last_error: Option<String>,
+}
+
+impl AstApp {
+    fn new(manager: Arc<PortManager>) -> Self {
+        let mut app = Self {
+            manager,
+            tabs: Vec::new(),
+            active_tab: 0,
+            port_name: String::new(),
+            baud_text: "115200".to_string(),
+            data_bits: 8,
+            parity: Parity::None,
+            stop_bits: 1,
+            available_ports: Vec::new(),
+            last_error: None,
+        };
+        app.refresh_ports();
+        app
+    }
+
+    /// 拉取每个打开页签的新日志行，追加到终端视图。
+    fn poll_tabs(&mut self) {
+        for tab in self.tabs.iter_mut() {
+            // 端口已被关闭（例如被 MCP 端关闭）时忽略，页签保留旧内容。
+            let Ok(diff) = self.manager.read_log_diff(&tab.port, tab.cursor) else {
+                continue;
+            };
+            if diff.reset {
+                // 日志被截断/轮转：从头重放，避免重复追加。
+                tab.view.clear();
+            }
+            if !diff.content.is_empty() {
+                tab.view.push_str(&diff.content);
+                trim_view(&mut tab.view);
+            }
+            tab.cursor = diff.next_cursor;
+        }
+    }
+
+    fn toolbar_ui(&mut self, ui: &mut egui::Ui) {
+        let selected_port = if self.port_name.is_empty() {
+            "select...".to_string()
+        } else {
+            self.port_name.clone()
+        };
+        let mut do_open = false;
+        let mut do_refresh = false;
+
+        // 工具栏控件较多，允许换行，避免窗口较窄时被裁掉。
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Port:");
+            ui.add(egui::TextEdit::singleline(&mut self.port_name).desired_width(110.0));
+
+            egui::ComboBox::from_label("Available")
+                .selected_text(selected_port)
+                .show_ui(ui, |ui| {
+                    let ports = self.available_ports.clone();
+                    for port in ports {
+                        if ui
+                            .selectable_label(self.port_name == port, port.as_str())
+                            .clicked()
+                        {
+                            self.port_name = port;
+                        }
+                    }
+                });
+
+            ui.separator();
+            ui.label("Baud:");
+            ui.add(egui::TextEdit::singleline(&mut self.baud_text).desired_width(64.0));
+
+            egui::ComboBox::from_label("Data")
+                .selected_text(self.data_bits.to_string())
+                .show_ui(ui, |ui| {
+                    for bits in [5u8, 6, 7, 8] {
+                        ui.selectable_value(&mut self.data_bits, bits, bits.to_string());
+                    }
+                });
+
+            egui::ComboBox::from_label("Parity")
+                .selected_text(parity_label(&self.parity))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.parity, Parity::None, "None");
+                    ui.selectable_value(&mut self.parity, Parity::Odd, "Odd");
+                    ui.selectable_value(&mut self.parity, Parity::Even, "Even");
+                });
+
+            egui::ComboBox::from_label("Stop")
+                .selected_text(self.stop_bits.to_string())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.stop_bits, 1u8, "1");
+                    ui.selectable_value(&mut self.stop_bits, 2u8, "2");
+                });
+
+            ui.separator();
+            if ui.button("Open").clicked() {
+                do_open = true;
+            }
+            if ui.button("Refresh ports").clicked() {
+                do_refresh = true;
+            }
+        });
+
+        if do_open {
+            self.open_active_port();
+        }
+        if do_refresh {
+            self.refresh_ports();
+        }
+    }
+
+    /// 每端口一个页签；点 "x" 关闭并移除页签。
+    fn tabs_ui(&mut self, ui: &mut egui::Ui) {
+        let mut close_idx: Option<usize> = None;
+        ui.horizontal_wrapped(|ui| {
+            if self.tabs.is_empty() {
+                ui.label("No ports open.");
+                return;
+            }
+            for i in 0..self.tabs.len() {
+                let selected = i == self.active_tab;
+                let name = self.tabs[i].port.clone();
+                if ui.selectable_label(selected, name.as_str()).clicked() {
+                    self.active_tab = i;
+                }
+                if ui.small_button("x").clicked() {
+                    close_idx = Some(i);
+                }
+                ui.separator();
+            }
+        });
+        if let Some(idx) = close_idx {
+            self.close_tab(idx);
+        }
+    }
+
+    /// 当前页签的终端视图；auto_scroll 为真时固定在底部。
+    fn terminal_ui(&mut self, ui: &mut egui::Ui) {
+        let idx = self.active_tab;
+        if idx >= self.tabs.len() {
+            ui.label("No port open. Type a port name above and click Open.");
+            return;
+        }
+        let tab = &mut self.tabs[idx];
+        egui::ScrollArea::vertical()
+            .auto_shrink([false; 2])
+            .stick_to_bottom(tab.auto_scroll)
+            .show(ui, |ui| {
+                ui.monospace(tab.view.as_str());
+            });
+    }
+
+    /// 当前页签的发送框：Enter 或 Send 按钮发送。
+    fn send_ui(&mut self, ui: &mut egui::Ui) {
+        let idx = self.active_tab;
+        if idx >= self.tabs.len() {
+            return;
+        }
+        let tab = &mut self.tabs[idx];
+
+        let mut do_send = false;
+        ui.horizontal(|ui| {
+            ui.label("Send:");
+            let width = ui.available_width();
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut tab.input)
+                    .hint_text("text or hex bytes")
+                    .desired_width(width),
+            );
+            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                do_send = true;
+                // 发送后保持焦点，方便连续输入。
+                response.request_focus();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut tab.hex_send, "HEX");
+            ui.checkbox(&mut tab.append_crlf, "CR+LF");
+            ui.checkbox(&mut tab.auto_scroll, "Auto-scroll");
+            if ui.button("Send").clicked() {
+                do_send = true;
+            }
+        });
+
+        if do_send {
+            // `tab` 的借用在此结束（NLL），可以再次可变借用 self。
+            self.send_active();
+        }
+    }
+
+    /// 状态栏：当前页签日志路径 + 最近一次错误。
+    fn status_ui(&mut self, ui: &mut egui::Ui) {
+        let active_port = self.tabs.get(self.active_tab).map(|tab| tab.port.clone());
+        let log_path = active_port.and_then(|port| {
+            self.manager
+                .list_open()
+                .into_iter()
+                .find(|info| info.config.name == port)
+                .map(|info| info.log_path.display().to_string())
+        });
+        let error = self.last_error.clone();
+
+        ui.horizontal(|ui| {
+            match log_path {
+                Some(path) => ui.label(format!("Log: {path}")),
+                None => ui.label("Log: -"),
+            };
+            if let Some(error) = error {
+                ui.colored_label(egui::Color32::RED, format!("Error: {error}"));
+            }
+        });
+    }
+
+    fn open_active_port(&mut self) {
+        let name = self.port_name.trim().to_string();
+        if name.is_empty() {
+            self.last_error = Some("port name is empty".to_string());
+            return;
+        }
+
+        let is_open = self
+            .manager
+            .list_open()
+            .iter()
+            .any(|info| info.config.name == name);
+
+        // 已有页签：端口仍在则直接切换，已被别处关闭则丢弃陈旧页签后重开。
+        if let Some(idx) = self.tabs.iter().position(|tab| tab.port == name) {
+            if is_open {
+                self.active_tab = idx;
+                return;
+            }
+            self.tabs.remove(idx);
+            self.fix_active_after_remove(idx);
+        }
+
+        // 端口已由 MCP 侧打开：直接建页签观察同一会话，不重复 open。
+        if is_open {
+            self.last_error = None;
+            self.tabs.push(TabState::new(name));
+            self.active_tab = self.tabs.len() - 1;
+            return;
+        }
+
+        let baud = match self.baud_text.trim().parse::<u32>() {
+            Ok(baud) if baud > 0 => baud,
+            _ => {
+                self.last_error = Some(format!("invalid baud rate: {}", self.baud_text.trim()));
+                return;
+            }
+        };
+
+        let mut cfg = PortConfig::new(name.clone(), baud);
+        cfg.data_bits = self.data_bits;
+        cfg.parity = self.parity.clone();
+        cfg.stop_bits = self.stop_bits;
+
+        match self.manager.open_port(cfg, None) {
+            Ok(_info) => {
+                self.last_error = None;
+                self.tabs.push(TabState::new(name));
+                self.active_tab = self.tabs.len() - 1;
+            }
+            Err(e) => self.last_error = Some(e.to_string()),
+        }
+    }
+
+    fn refresh_ports(&mut self) {
+        match self.manager.list_ports() {
+            Ok(ports) => {
+                self.available_ports = ports;
+                self.last_error = None;
+            }
+            Err(e) => self.last_error = Some(e.to_string()),
+        }
+    }
+
+    fn close_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        let tab = self.tabs.remove(idx);
+        self.fix_active_after_remove(idx);
+        if let Err(e) = self.manager.close_port(&tab.port) {
+            self.last_error = Some(e.to_string());
+        }
+    }
+
+    /// 移除 idx 后修正活动页签下标。
+    fn fix_active_after_remove(&mut self, idx: usize) {
+        if self.active_tab > idx {
+            self.active_tab -= 1;
+        } else if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len().saturating_sub(1);
+        }
+    }
+
+    /// 把发送框内容按 HEX/文本编码后写入串口；成功则清空输入。
+    fn send_active(&mut self) {
+        let idx = self.active_tab;
+        if idx >= self.tabs.len() {
+            self.last_error = Some("no active port".to_string());
+            return;
+        }
+        let tab = &mut self.tabs[idx];
+
+        let bytes = if tab.hex_send {
+            match parse_hex(&tab.input) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    self.last_error = Some(e);
+                    return;
+                }
+            }
+        } else {
+            tab.input.as_bytes().to_vec()
+        };
+        let mut data = bytes;
+        if tab.append_crlf {
+            data.extend_from_slice(b"\r\n");
+        }
+        // 仅当最终（含 CR+LF）无任何字节时报错，允许直接回车发送换行。
+        if data.is_empty() {
+            self.last_error = Some("nothing to send".to_string());
+            return;
+        }
+
+        match self.manager.send(&tab.port, &data) {
+            Ok(()) => {
+                tab.input.clear();
+                self.last_error = None;
+            }
+            Err(e) => self.last_error = Some(e.to_string()),
+        }
+    }
+}
+
+impl eframe::App for AstApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_tabs();
+        // 定时重绘，让后台线程写入的新数据尽快显示。
+        ctx.request_repaint_after(Duration::from_millis(POLL_INTERVAL_MS));
+
+        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+            self.toolbar_ui(ui);
+        });
+        egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
+            self.tabs_ui(ui);
+        });
+        // 先加状态栏，使其固定在窗口最底部；发送框位于其上方。
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+            self.status_ui(ui);
+        });
+        egui::TopBottomPanel::bottom("send").show(ctx, |ui| {
+            self.send_ui(ui);
+        });
+        egui::CentralPanel::default().show(ctx, |ui| {
+            self.terminal_ui(ui);
+        });
+    }
+}
+
+/// 视图超过上限时从头部按字符边界裁剪。
+fn trim_view(view: &mut String) {
+    if view.len() <= MAX_VIEW_BYTES {
+        return;
+    }
+    let mut cut = view.len() - MAX_VIEW_BYTES;
+    while cut < view.len() && !view.is_char_boundary(cut) {
+        cut += 1;
+    }
+    view.drain(..cut);
+}
+
+fn parity_label(parity: &Parity) -> &'static str {
+    match parity {
+        Parity::None => "None",
+        Parity::Odd => "Odd",
+        Parity::Even => "Even",
+    }
+}
+
+/// 解析十六进制字符串，忽略空白；非法字符/奇数位返回可读错误。
+fn parse_hex(input: &str) -> Result<Vec<u8>, String> {
+    let digits: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if digits.len() % 2 != 0 {
+        return Err(format!("hex input has odd number of digits: {}", digits.len()));
+    }
+    let mut out = Vec::with_capacity(digits.len() / 2);
+    for pair in digits.chunks_exact(2) {
+        let hi = hex_val(pair[0])
+            .ok_or_else(|| format!("invalid hex digit: {}", pair[0] as char))?;
+        let lo = hex_val(pair[1])
+            .ok_or_else(|| format!("invalid hex digit: {}", pair[1] as char))?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
