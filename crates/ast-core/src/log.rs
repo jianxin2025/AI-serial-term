@@ -20,8 +20,10 @@ pub struct LogDiff {
 }
 
 /// 无结束换行的挂起行，超时刷出的间隔。
+/// 300ms：兼顾 shell 提示符（无换行）的显示延迟与跨 chunk 半行合并；
+/// 读线程每 100ms 轮询一次 flush_stale，实际延迟 ≤ ~400ms。
 pub fn pending_flush_after() -> Duration {
-    Duration::from_millis(1000)
+    Duration::from_millis(300)
 }
 
 /// 挂起缓冲上限：超过则强制断行，防止无换行数据流撑爆内存。

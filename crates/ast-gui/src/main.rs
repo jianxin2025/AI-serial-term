@@ -14,7 +14,8 @@ use std::time::Duration;
 const DEFAULT_MCP_PORT: u16 = 9527;
 /// 单个页签终端视图上限：2 MiB，超出从头部按字符边界裁剪。
 const MAX_VIEW_BYTES: usize = 2 * 1024 * 1024;
-/// 串口新数据轮询间隔，同时作为界面重绘节拍。
+/// 串口新数据轮询间隔（日志游标增量读），同时作为界面重绘节拍。
+/// 100ms：低于此间隔时 GUI 对串口输入/输出的显示延迟明显。
 const POLL_INTERVAL_MS: u64 = 100;
 
 const USAGE: &str = "\
