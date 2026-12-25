@@ -19,36 +19,39 @@ https://github.com/jianxin2025/AI-serial-term/releases/latest → `ast.exe`（�
 
 ## MCP 接入
 
-MCP 服务有两种启动方式，按使用场景选择。
+MCP 服务内嵌在 GUI 里，可在界面上随时开关、改端口、开局域网。**本地 GUI 与远程 AI 可同时使用**：双方读写同一个串口，GUI 终端实时显示每一方收发（同一日志流）。
 
-### 方式 A：GUI 模式（默认，本机使用）
+### GUI 内 MCP 控制区
 
-直接双击 `ast.exe`。内嵌 MCP 服务自动启动，监听 `127.0.0.1:9527`。
+工具栏下方 "MCP:" 一行：
 
-- 只能被**本机** AI 客户端访问
-- 无需鉴权（127.0.0.1 不暴露到网络）
-- 适合：在同一台 Windows 机器上跑 Claude Code / Cursor 等 AI 工具
+- **启用** 复选框：开/关内嵌 MCP HTTP 服务
+- **局域网** 复选框：勾选后绑定 `0.0.0.0` 允许远程 AI 访问（**必须设置令牌**，否则拒绝启动）
+- **令牌** 输入框：LAN 模式的 Bearer token
+- **端口**：默认 9527
+- 状态指示：绿色 "运行中 127.0.0.1:9527" 或红色错误
 
-### 方式 B：headless 模式（局域网远程）
+### 两种用法
 
-如果 AI 在**另一台机器**（Linux 服务器或另一台 Windows），需要 headless 模式绑定局域网地址并开启鉴权。
+**本机 AI**：双击 `ast.exe`，MCP 默认开启监听 `127.0.0.1:9527`。客户端配 `http://127.0.0.1:9527/mcp`（无需鉴权）。
+
+**远程 AI + 本地 GUI**：双击 `ast.exe`，勾选 **局域网**、填令牌，远程客户端配 `http://<Windows-IP>:9527/mcp` + `Authorization: Bearer <令牌>`。GUI 照常显示所有收发。
+
+headless 模式（无 GUI 纯服务）仍可用：`ast.exe --headless --lan --token <密钥>`，但与 GUI 模式**互斥**（同占 9527 端口）。
+
+### Windows 防火墙（远程模式）
+
+局域网 AI 连不上时，放行 9527 端口：
 
 ```powershell
-# Windows 机器上，命令行运行（不要用双击）
-ast.exe --headless --lan --token <你的密钥> --port 9527
+New-NetFirewallRule -DisplayName "AI-serial-term MCP" -Direction Inbound -LocalPort 9527 -Protocol TCP -Action Allow
 ```
-
-- `--lan`：绑定 `0.0.0.0`，允许局域网访问
-- `--token`：必填，远程请求必须带 `Authorization: Bearer <你的密钥>`，否则拒绝启动（fail closed）
-- 只提供 MCP 服务，无 GUI
-
-**两种模式不要同时跑**：GUI 模式已经占了 9527 端口，再启动 headless 会冲突。想用远程 AI 就先关闭 GUI，用 headless 模式。
 
 ### 客户端配置
 
 #### Claude Code
 
-本机（方式 A）：
+本机：
 
 ```json
 {
@@ -61,7 +64,7 @@ ast.exe --headless --lan --token <你的密钥> --port 9527
 }
 ```
 
-远程（方式 B）：
+远程：
 
 ```json
 {
@@ -105,14 +108,6 @@ ast.exe --headless --lan --token <你的密钥> --port 9527
     }
   }
 }
-```
-
-### Windows 防火墙（远程模式）
-
-局域网 AI 连不上时，检查 Windows 防火墙放行 9527 端口：
-
-```powershell
-New-NetFirewallRule -DisplayName "AI-serial-term MCP" -Direction Inbound -LocalPort 9527 -Protocol TCP -Action Allow
 ```
 
 ## MCP 工具（8 个）

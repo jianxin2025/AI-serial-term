@@ -44,19 +44,11 @@ fn main() {
     }
 }
 
-/// 默认模式：GUI + 内嵌 MCP HTTP 服务（同进程共享 PortManager）。
+/// 默认模式：GUI + 可开关的 MCP HTTP 服务（同进程共享 PortManager）。
+/// 服务默认只监听 127.0.0.1；勾选 LAN 后绑定 0.0.0.0 且强制令牌（fail closed）。
+/// 本地 AI 与远程 AI 可同时连接；GUI 页签实时显示双方收发（同一日志流）。
 fn run_gui() {
     let manager = Arc::new(PortManager::new());
-
-    // 后台线程跑 HTTP 服务；端口被占用等错误只打印，不影响 GUI。
-    let server_manager = Arc::clone(&manager);
-    std::thread::spawn(move || {
-        if let Err(e) = ast_mcp::http::serve(server_manager, ast_mcp::http::HttpConfig::default()) {
-            eprintln!("embedded MCP HTTP server stopped: {e}");
-        }
-    });
-
-    let app_manager = Arc::clone(&manager);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1000.0, 700.0])
@@ -68,7 +60,7 @@ fn run_gui() {
         options,
         Box::new(move |cc| {
             install_cjk_fonts(&cc.egui_ctx);
-            Ok(Box::new(AstApp::new(Arc::clone(&app_manager))))
+            Ok(Box::new(AstApp::new(Arc::clone(&manager))))
         }),
     );
     if let Err(e) = result {
@@ -192,6 +184,92 @@ struct AstApp {
     stop_bits: u8,
     available_ports: Vec<String>,
     last_error: Option<String>,
+    /// MCP 服务状态（GUI 开关控制，见 update 里的期望状态同步）。
+    mcp: McpState,
+}
+
+/// 内嵌 MCP 服务的期望状态与当前线程。
+struct McpState {
+    enabled: bool,
+    lan: bool,
+    port: u16,
+    token: String,
+    /// 当前服务句柄（有值 = 正在运行）。
+    running: Option<ast_mcp::http::Server>,
+    /// 已生效的配置（用于检测变更后重启）。
+    applied: Option<ast_mcp::http::HttpConfig>,
+    /// 服务最近一次失败原因（绑定失败等），显示在工具栏。
+    server_error: Option<String>,
+}
+
+impl Default for McpState {
+    fn default() -> Self {
+        Self {
+            // MCP 默认开启：只监听 127.0.0.1，本机 AI 可用；远程需勾选 LAN。
+            enabled: true,
+            lan: false,
+            port: DEFAULT_MCP_PORT,
+            token: String::new(),
+            running: None,
+            applied: None,
+            server_error: None,
+        }
+    }
+}
+
+impl McpState {
+    /// 按期望状态启停服务；配置变化则重启。
+    fn sync(&mut self, manager: &Arc<PortManager>) {
+        let running = self.running.is_some();
+        if self.enabled != running {
+            if self.enabled {
+                self.start(manager);
+            } else {
+                self.stop();
+            }
+            return;
+        }
+        // 运行中改了端口/LAN/令牌：重启应用新配置。
+        if running && self.applied.as_ref() != Some(&mcp_cfg(self)) {
+            self.stop();
+            self.start(manager);
+        }
+    }
+
+    fn start(&mut self, manager: &Arc<PortManager>) {
+        self.server_error = None;
+        let cfg = mcp_cfg(self);
+        match ast_mcp::http::Server::start(Arc::clone(manager), cfg.clone()) {
+            Ok(server) => {
+                self.running = Some(server);
+                self.applied = Some(cfg);
+            }
+            Err(e) => {
+                self.server_error = Some(format!("MCP 启动失败: {e}"));
+                self.applied = None;
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(server) = self.running.take() {
+            server.shutdown();
+        }
+        self.applied = None;
+    }
+}
+
+/// 期望的 MCP 服务配置。
+fn mcp_cfg(state: &McpState) -> ast_mcp::http::HttpConfig {
+    ast_mcp::http::HttpConfig {
+        port: state.port,
+        bind_lan: state.lan,
+        token: if state.token.trim().is_empty() {
+            None
+        } else {
+            Some(state.token.trim().to_string())
+        },
+    }
 }
 
 impl AstApp {
@@ -207,6 +285,7 @@ impl AstApp {
             stop_bits: 1,
             available_ports: Vec::new(),
             last_error: None,
+            mcp: McpState::default(),
         };
         app.refresh_ports();
         app
@@ -292,6 +371,27 @@ impl AstApp {
             }
             if ui.button("Refresh ports").clicked() {
                 do_refresh = true;
+            }
+        });
+
+        // MCP 服务控制行：本地 AI（127.0.0.1）与远程 AI（LAN+token）可同开。
+        ui.horizontal_wrapped(|ui| {
+            ui.label("MCP:");
+            ui.checkbox(&mut self.mcp.enabled, "启用");
+            ui.checkbox(&mut self.mcp.lan, "局域网");
+            ui.add(egui::TextEdit::singleline(&mut self.mcp.token)
+                .password(true)
+                .desired_width(120.0)
+                .hint_text("LAN 令牌"));
+            ui.add(egui::DragValue::new(&mut self.mcp.port).range(1..=65535));
+            if let Some(err) = &self.mcp.server_error {
+                ui.colored_label(egui::Color32::from_rgb(255, 90, 90), err.clone());
+            } else if self.mcp.enabled {
+                let bind = if self.mcp.lan { "0.0.0.0" } else { "127.0.0.1" };
+                ui.colored_label(
+                    egui::Color32::from_rgb(90, 200, 90),
+                    format!("运行中 {bind}:{}", self.mcp.port),
+                );
             }
         });
 
@@ -579,6 +679,8 @@ impl AstApp {
 impl eframe::App for AstApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_tabs();
+        // 期望状态（开关/LAN/端口/令牌）变化时同步 MCP 服务。
+        self.mcp.sync(&self.manager);
         // 定时重绘，让后台线程写入的新数据尽快显示。
         ctx.request_repaint_after(Duration::from_millis(POLL_INTERVAL_MS));
 

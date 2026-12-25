@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// HTTP 传输配置。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpConfig {
     /// 监听端口，默认 9527。
     pub port: u16,
@@ -52,20 +52,108 @@ pub fn serve(manager: Arc<PortManager>, cfg: HttpConfig) -> std::io::Result<()> 
         format!("127.0.0.1:{port}")
     };
     let listener = TcpListener::bind(addr)?;
-    let token = Arc::new(token);
-
-    for incoming in listener.incoming() {
+    let running = Running {
+        listener,
+        stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    let running = Arc::new(running);
+    for incoming in running.listener.incoming() {
+        if running.stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
         let stream = match incoming {
             Ok(stream) => stream,
             Err(_) => continue,
         };
         let manager = Arc::clone(&manager);
-        let token = Arc::clone(&token);
+        let token = token.clone();
         std::thread::spawn(move || {
             let _ = handle_conn(stream, &manager, token.as_deref());
         });
     }
     Ok(())
+}
+
+/// 可停止的 HTTP 服务句柄（GUI 动态开关用）。
+/// stop() 会解除 accept 阻塞并等待服务线程退出，端口立即释放。
+pub struct Server {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    listener_addr: std::net::SocketAddr,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+struct Running {
+    listener: TcpListener,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Server {
+    /// 按配置绑定并启动服务线程；绑定失败或 LAN 无 token 返回 Err（不落线程）。
+    pub fn start(manager: Arc<PortManager>, cfg: HttpConfig) -> std::io::Result<Self> {
+        if cfg.bind_lan && cfg.token.as_deref().map_or(true, |t| t.is_empty()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "bind_lan requires token",
+            ));
+        }
+        let addr = if cfg.bind_lan {
+            format!("0.0.0.0:{}", cfg.port)
+        } else {
+            format!("127.0.0.1:{}", cfg.port)
+        };
+        let listener = TcpListener::bind(&addr)?;
+        let listener_addr = listener.local_addr()?;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let running = std::sync::Arc::new(Running {
+            listener,
+            stop: std::sync::Arc::clone(&stop),
+        });
+        let token = Arc::new(cfg.token);
+        let thread = std::thread::spawn(move || {
+            // 500ms 轮询 + 非阻塞 accept：stop 置位后最多 500ms 退出循环。
+            let _ = running.listener.set_nonblocking(true);
+            loop {
+                if running.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                match running.listener.accept() {
+                    Ok((stream, _)) => {
+                        let manager = Arc::clone(&manager);
+                        let token = Arc::clone(&token);
+                        std::thread::spawn(move || {
+                            let _ = handle_conn(stream, &manager, token.as_deref());
+                        });
+                    }
+                    // 非阻塞无连接：WouldBlock 继续轮询；其他错误继续重试。
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            stop,
+            listener_addr,
+            thread: Some(thread),
+        })
+    }
+
+    /// 停止服务并 join 线程（端口随即释放）。
+    pub fn shutdown(mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        // 主动连一次解除 accept 前的 sleep 窗口（最坏 100ms）。
+        let _ = TcpStream::connect(self.listener_addr);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+
+    pub fn local_addr(&self) -> std::net::SocketAddr {
+        self.listener_addr
+    }
 }
 
 /// 处理单个连接：解析请求 → 鉴权 → JSON-RPC → 写响应。
