@@ -19,11 +19,36 @@ https://github.com/jianxin2025/AI-serial-term/releases/latest → `ast.exe`（�
 
 ## MCP 接入
 
-### 本地 AI（HTTP，最简单）
+MCP 服务有两种启动方式，按使用场景选择。
 
-MCP 端点为 Streamable HTTP：`http://127.0.0.1:9527/mcp`（无鉴权，仅本机可访问）。
+### 方式 A：GUI 模式（默认，本机使用）
 
-Claude Code 示例（`.mcp.json` 或 `claude mcp add`）：
+直接双击 `ast.exe`。内嵌 MCP 服务自动启动，监听 `127.0.0.1:9527`。
+
+- 只能被**本机** AI 客户端访问
+- 无需鉴权（127.0.0.1 不暴露到网络）
+- 适合：在同一台 Windows 机器上跑 Claude Code / Cursor 等 AI 工具
+
+### 方式 B：headless 模式（局域网远程）
+
+如果 AI 在**另一台机器**（Linux 服务器或另一台 Windows），需要 headless 模式绑定局域网地址并开启鉴权。
+
+```powershell
+# Windows 机器上，命令行运行（不要用双击）
+ast.exe --headless --lan --token <你的密钥> --port 9527
+```
+
+- `--lan`：绑定 `0.0.0.0`，允许局域网访问
+- `--token`：必填，远程请求必须带 `Authorization: Bearer <你的密钥>`，否则拒绝启动（fail closed）
+- 只提供 MCP 服务，无 GUI
+
+**两种模式不要同时跑**：GUI 模式已经占了 9527 端口，再启动 headless 会冲突。想用远程 AI 就先关闭 GUI，用 headless 模式。
+
+### 客户端配置
+
+#### Claude Code
+
+本机（方式 A）：
 
 ```json
 {
@@ -36,15 +61,27 @@ Claude Code 示例（`.mcp.json` 或 `claude mcp add`）：
 }
 ```
 
-### 只支持 stdio 的客户端
+远程（方式 B）：
 
-用内置代理转发到运行中的 HTTP 服务：
-
+```json
+{
+  "mcpServers": {
+    "ai-serial-term": {
+      "type": "http",
+      "url": "http://<Windows-IP>:9527/mcp",
+      "headers": {
+        "Authorization": "Bearer <你的密钥>"
+      }
+    }
+  }
+}
 ```
-ast.exe mcp-stdio --host 127.0.0.1 --port 9527
-```
 
-`.mcp.json` 示例：
+#### stdio 客户端（Cursor、Cline 等）
+
+只支持 stdio 的客户端用内置代理转发到 HTTP 服务。
+
+本机：
 
 ```json
 {
@@ -57,17 +94,26 @@ ast.exe mcp-stdio --host 127.0.0.1 --port 9527
 }
 ```
 
-### 远程 AI（局域网）
+远程：
 
-在运行 `ast.exe` 的 Windows 机器上，以 headless 模式开局域网服务（必须带 token，否则拒绝启动）：
-
+```json
+{
+  "mcpServers": {
+    "ai-serial-term": {
+      "command": "C:\\path\\to\\ast.exe",
+      "args": ["mcp-stdio", "--host", "<Windows-IP>", "--port", "9527", "--token", "<你的密钥>"]
+    }
+  }
+}
 ```
-ast.exe --headless --lan --token <你的密钥> --port 9527
+
+### Windows 防火墙（远程模式）
+
+局域网 AI 连不上时，检查 Windows 防火墙放行 9527 端口：
+
+```powershell
+New-NetFirewallRule -DisplayName "AI-serial-term MCP" -Direction Inbound -LocalPort 9527 -Protocol TCP -Action Allow
 ```
-
-远程 AI 侧（Linux/Windows 均可）用 HTTP 端点 `http://<Windows-IP>:9527/mcp`，带请求头 `Authorization: Bearer <你的密钥>`；或本地跑 `ast mcp-stdio --host <Windows-IP> --port 9527 --token <你的密钥>` 转发。
-
-Windows 防火墙需放行 9527 端口。
 
 ## MCP 工具（8 个）
 
@@ -90,6 +136,15 @@ Windows 防火墙需放行 9527 端口。
 - 多个 AI 客户端各自持游标，互不影响
 - `reset: true` 表示游标超出文件（日志被截断/轮转），`content` 为从头全文，需重置本地游标
 - 非文本字节以 `\xNN` 转义；UTF-8 字符不会拆断
+
+### 典型工作流
+
+1. `list_ports` → 找到目标串口（如 `COM3`）
+2. `open_port {port: "COM3", baud: 115200}` → 返回日志路径
+3. `send {port: "COM3", data: "ls /", append: "crlf"}` → 发命令
+4. `read_log_diff {port: "COM3", cursor: 0}` → 拿到全部历史 + `next_cursor`
+5. `read_log_diff {port: "COM3", cursor: <上次返回的 next_cursor>}` → 只拿新增内容
+6. `close_port {port: "COM3"}` → 关闭
 
 ## 命令行模式
 
