@@ -97,14 +97,18 @@ fn t02_rx_lines_follow_content_newlines() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = LogStore::open(dir.path().join("p.log")).unwrap();
     store.append(Direction::Rx, b"aa\r\nbb\r\nc").unwrap();
-    store.append(Direction::Rx, b"c\r\n").unwrap();
-    let d = store.read_diff(0).unwrap();
-    let lines: Vec<&str> = d.content.lines().collect();
-    assert_eq!(lines.len(), 2, "cc joined: {:?}", d.content);
+    // 第一次 append 后：aa/bb 两行落盘，尾部的 c 挂起等待
+    let d1 = store.read_diff(0).unwrap();
+    let lines: Vec<&str> = d1.content.lines().collect();
+    assert_eq!(lines.len(), 2, "pending c must not be flushed: {:?}", d1.content);
     assert!(lines[0].contains(" RX aa"));
     assert!(lines[1].contains(" RX bb"));
-    let d2 = store.read_diff(d.next_cursor).unwrap();
-    assert!(d2.content.contains(" RX cc"), "pending cc flushed after full line: {:?}", d2.content);
+
+    // 第二次 append 补齐挂起行：c + c = cc 合并成一行，增量读可见
+    store.append(Direction::Rx, b"c\r\n").unwrap();
+    let d2 = store.read_diff(d1.next_cursor).unwrap();
+    assert_eq!(d2.content.lines().count(), 1, "pending c merged with new c: {:?}", d2.content);
+    assert!(d2.content.contains(" RX cc"), "got: {:?}", d2.content);
 }
 
 #[test]
