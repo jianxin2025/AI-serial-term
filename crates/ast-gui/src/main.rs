@@ -5,6 +5,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use ast_core::{Parity, PortConfig, PortManager};
+use ast_gui::ansi;
 use eframe::egui;
 use std::sync::Arc;
 use std::time::Duration;
@@ -343,17 +344,15 @@ impl AstApp {
                 .auto_shrink([false; 2])
                 .stick_to_bottom(tab.auto_scroll)
                 .show(ui, |ui| {
-                    ui.monospace(
-                        egui::RichText::new(tab.view.as_str())
-                            .monospace()
-                            .size(14.0)
-                            .color(egui::Color32::from_rgb(220, 220, 220)),
-                    );
+                    // 按 ANSI SGR 着色渲染；日志里的转义形式 \x1b[...m 也能识别。
+                    ui.add(egui::Label::new(ansi::render_to_layout_job(
+                        &tab.view, 14.0,
+                    )));
                 });
         });
     }
 
-    /// 当前页签的发送框：Enter 或 Send 按钮发送。
+    /// 当前页签的发送框：Enter 或 Send 按钮发送；Tab 透传给远端 shell 做补全。
     fn send_ui(&mut self, ui: &mut egui::Ui) {
         let idx = self.active_tab;
         if idx >= self.tabs.len() {
@@ -362,17 +361,40 @@ impl AstApp {
         let tab = &mut self.tabs[idx];
 
         let mut do_send = false;
+        let mut do_tab = false;
+        // 固定 id：需要在添加 TextEdit 之前查询它是否已有焦点。
+        let input_id = egui::Id::new("ast_send_input");
+        let input_focused = ui.memory(|m| m.has_focus(input_id));
         ui.horizontal(|ui| {
             ui.label("Send:");
             let width = ui.available_width();
+            if input_focused {
+                // 在 TextEdit 处理事件前消费 Tab，避免被输入框吞掉或切换焦点。
+                // `lock_focus(true)` 同时让 egui 的 Tab 焦点遍历绕开这个输入框。
+                let tab_pressed = ui.input_mut(|i| {
+                    // winit 一般不为 Tab 生成 Event::Text，仍防御性清理。
+                    i.events
+                        .retain(|e| !matches!(e, egui::Event::Text(t) if t.as_str() == "\t"));
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
+                });
+                if tab_pressed {
+                    do_tab = true;
+                }
+            }
             let response = ui.add(
                 egui::TextEdit::singleline(&mut tab.input)
+                    .id(input_id)
                     .hint_text("text or hex bytes")
-                    .desired_width(width),
+                    .desired_width(width)
+                    .lock_focus(true),
             );
             if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 do_send = true;
                 // 发送后保持焦点，方便连续输入。
+                response.request_focus();
+            }
+            if do_tab {
+                // 兜底：即使本帧焦点遍历抢走了 Tab，也把焦点留在发送框。
                 response.request_focus();
             }
         });
@@ -385,8 +407,11 @@ impl AstApp {
             }
         });
 
+        // `tab` 的借用在此结束（NLL），可以再次可变借用 self。
+        if do_tab {
+            self.send_tab();
+        }
         if do_send {
-            // `tab` 的借用在此结束（NLL），可以再次可变借用 self。
             self.send_active();
         }
     }
@@ -534,6 +559,19 @@ impl AstApp {
                 self.last_error = None;
             }
             Err(e) => self.last_error = Some(e.to_string()),
+        }
+    }
+
+    /// Tab 补全：把单个 0x09 字节发给远端 shell，不写输入框、不追加 CRLF，
+    /// 由串口另一侧的 shell 决定补全结果。
+    fn send_tab(&mut self) {
+        let idx = self.active_tab;
+        if idx >= self.tabs.len() {
+            return;
+        }
+        let port = self.tabs[idx].port.clone();
+        if let Err(e) = self.manager.send(&port, b"\t") {
+            self.last_error = Some(e.to_string());
         }
     }
 }
