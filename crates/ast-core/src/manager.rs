@@ -209,13 +209,14 @@ impl Default for PortManager {
 /// 读线程主体：阻塞读 → 写日志 → 写环形缓冲。收到数据严格按此顺序。
 fn reader_loop(shared: Arc<SharedState>, mut port: Box<dyn serialport::SerialPort>) {
     let mut buf = [0u8; READ_BUF_SIZE];
+    let flush_after = crate::log::pending_flush_after();
     // 每轮 read 前检查 stop；超时为 100ms，close 后最多阻塞一个周期。
     while !shared.stop.load(Ordering::Relaxed) {
         match port.read(&mut buf) {
             Ok(0) => {}
             Ok(n) => {
                 let data = &buf[..n];
-                // ① 追加日志；写日志失败不致命，继续读，避免一处 IO 抖动令会话停摆。
+                // ① 追加日志（按内容换行切行）；写日志失败不致命，继续读，避免一处 IO 抖动令会话停摆。
                 {
                     let mut log = lock_or_recover(&shared.log);
                     let _ = log.append(Direction::Rx, data);
@@ -229,13 +230,22 @@ fn reader_loop(shared: Arc<SharedState>, mut port: Box<dyn serialport::SerialPor
                     }
                     ring.extend(data.iter().copied());
                 }
+                continue;
             }
-            // 读超时是正常现象（无数据），继续下一轮。
-            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
+            // 读超时是正常现象（无数据）：刷出挂起超时的半行（如无换行的 shell 提示符）。
+            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                let mut log = lock_or_recover(&shared.log);
+                let _ = log.flush_stale(flush_after);
+                continue;
+            }
             // 设备拔出/其他 IO 错误：退出读线程。
             Err(_) => break,
         }
     }
+    // 退出前无条件刷出挂起行，避免尾部数据丢失。
+    let mut log = lock_or_recover(&shared.log);
+    let _ = log.flush_all();
+    drop(log);
     shared.alive.store(false, Ordering::Relaxed);
 }
 

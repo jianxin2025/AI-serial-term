@@ -7,7 +7,7 @@ use std::path::PathBuf;
 pub mod log;
 pub mod manager;
 
-pub use log::{LogDiff, LogStore, format_line};
+pub use log::{pending_flush_after, LineSplitter, LogDiff, LogStore};
 pub use manager::PortManager;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
