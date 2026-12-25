@@ -63,8 +63,10 @@ pub struct LogDiff {
 
 ## 3. 日志格式与游标
 
-- 文件：默认 `logs/<port>/<YYYYMMDD-HHMMSS>.log`（`open_port` 时可指定 `log_path`）
-- 每个 RX/TX chunk 写成若干行，每行前缀：`[YYYY-MM-DD HH:MM:SS.mmm] RX|TX 内容`
+- 文件：默认 `logs/<port>/<YYYYMMDD-HHMMSS>.log`（`open_port` 时可指定 `log_path`；port 为 Windows 保留名 COM/LPT/CON 等时目录加 `port_` 前缀）
+- 行切分：以串口流内容中的真实换行（`\r\n` / `\n`）为界；chunk 边界任意，跨 chunk 的半行缓冲待合并（LineSplitter）。
+  挂起超过 1s 无后续数据则超时刷出（如无换行的 shell 提示符）；TX 离散写入当场成行；关闭会话刷出全部挂起
+- 每行前缀：`[YYYY-MM-DD HH:MM:SS.mmm] RX|TX 内容`
   - 非文本字节以 `\xNN` 转义保留；UTF-8 按字符边界切行，不拆字符
   - 本地时区，毫秒精度
 - `read_log_diff(cursor)`：读 `[cursor, file_len)`，按行边界切（返回的 `next_cursor` 永远落在行边界或 EOF）
